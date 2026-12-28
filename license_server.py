@@ -42,6 +42,7 @@ def initialize():
                 expires_at TEXT,
                 device_limit INTEGER NOT NULL DEFAULT 1,
                 product TEXT NOT NULL DEFAULT '',
+                key_preview TEXT NOT NULL DEFAULT '',
                 revoked INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
@@ -61,6 +62,10 @@ def initialize():
         if "product" not in columns:
             connection.execute(
                 "ALTER TABLE licenses ADD COLUMN product TEXT NOT NULL DEFAULT ''"
+            )
+        if "key_preview" not in columns:
+            connection.execute(
+                "ALTER TABLE licenses ADD COLUMN key_preview TEXT NOT NULL DEFAULT ''"
             )
 
 
@@ -108,6 +113,8 @@ class LicenseHandler(BaseHTTPRequestHandler):
             self.revoke_key(payload)
         elif path == "/api/admin/reset-device":
             self.reset_device(payload)
+        elif path == "/api/admin/licenses":
+            self.list_licenses(payload)
         else:
             self.send_json(404, {"valid": False, "error": "Not found"})
 
@@ -220,14 +227,17 @@ class LicenseHandler(BaseHTTPRequestHandler):
             try:
                 connection.execute(
                     """
-                    INSERT INTO licenses (key_hash, expires_at, device_limit, product, revoked, created_at)
-                    VALUES (?, ?, ?, ?, 0, ?)
+                    INSERT INTO licenses (
+                        key_hash, expires_at, device_limit, product, key_preview, revoked, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 0, ?)
                     """,
                     (
                         key_hash(key),
                         expires_at,
                         max(1, device_limit),
                         product,
+                        key[-12:],
                         iso(utc_now()),
                     ),
                 )
@@ -241,19 +251,69 @@ class LicenseHandler(BaseHTTPRequestHandler):
             "product": product,
         })
 
+    def list_licenses(self, payload):
+        if not authorized(self.headers):
+            self.send_json(401, {"error": "Unauthorized"})
+            return
+        with connect() as connection:
+            licenses = connection.execute(
+                """
+                SELECT l.id, l.key_preview, l.expires_at, l.device_limit, l.product,
+                       l.revoked, l.created_at,
+                       COUNT(a.device_id) AS device_count
+                FROM licenses l
+                LEFT JOIN activations a ON a.license_id = l.id
+                GROUP BY l.id
+                ORDER BY l.id DESC
+                """
+            ).fetchall()
+            items = []
+            for license in licenses:
+                devices = connection.execute(
+                    """
+                    SELECT device_id, activated_at
+                    FROM activations
+                    WHERE license_id = ?
+                    ORDER BY activated_at DESC
+                    """,
+                    (license["id"],),
+                ).fetchall()
+                items.append({
+                    "id": license["id"],
+                    "keyPreview": license["key_preview"],
+                    "expiresAt": license["expires_at"],
+                    "deviceLimit": license["device_limit"],
+                    "product": license["product"],
+                    "revoked": bool(license["revoked"]),
+                    "createdAt": license["created_at"],
+                    "deviceCount": license["device_count"],
+                    "devices": [
+                        {"deviceId": row["device_id"], "activatedAt": row["activated_at"]}
+                        for row in devices
+                    ],
+                })
+        self.send_json(200, {"licenses": items})
+
     def revoke_key(self, payload):
         if not authorized(self.headers):
             self.send_json(401, {"error": "Unauthorized"})
             return
         key = str(payload.get("key", "")).strip()
-        if not key:
+        license_id = payload.get("licenseId")
+        if not key and license_id is None:
             self.send_json(400, {"error": "Key is required"})
             return
         with connect() as connection:
-            cursor = connection.execute(
-                "UPDATE licenses SET revoked = 1 WHERE key_hash = ?",
-                (key_hash(key),),
-            )
+            if license_id is not None:
+                cursor = connection.execute(
+                    "UPDATE licenses SET revoked = 1 WHERE id = ?",
+                    (int(license_id),),
+                )
+            else:
+                cursor = connection.execute(
+                    "UPDATE licenses SET revoked = 1 WHERE key_hash = ?",
+                    (key_hash(key),),
+                )
         self.send_json(200, {"revoked": cursor.rowcount == 1})
 
     def reset_device(self, payload):
@@ -262,14 +322,21 @@ class LicenseHandler(BaseHTTPRequestHandler):
             return
         key = str(payload.get("key", "")).strip()
         device_id = str(payload.get("deviceId", "")).strip()
-        if not key:
+        license_id = payload.get("licenseId")
+        if not key and license_id is None:
             self.send_json(400, {"error": "Key is required"})
             return
         with connect() as connection:
-            license = connection.execute(
-                "SELECT id FROM licenses WHERE key_hash = ?",
-                (key_hash(key),),
-            ).fetchone()
+            if license_id is not None:
+                license = connection.execute(
+                    "SELECT id FROM licenses WHERE id = ?",
+                    (int(license_id),),
+                ).fetchone()
+            else:
+                license = connection.execute(
+                    "SELECT id FROM licenses WHERE key_hash = ?",
+                    (key_hash(key),),
+                ).fetchone()
             if license is None:
                 self.send_json(404, {"reset": False, "error": "Key not found"})
                 return
