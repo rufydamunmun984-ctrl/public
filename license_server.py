@@ -106,6 +106,8 @@ class LicenseHandler(BaseHTTPRequestHandler):
             self.create_key(payload)
         elif path == "/api/admin/revoke":
             self.revoke_key(payload)
+        elif path == "/api/admin/reset-device":
+            self.reset_device(payload)
         else:
             self.send_json(404, {"valid": False, "error": "Not found"})
 
@@ -253,6 +255,37 @@ class LicenseHandler(BaseHTTPRequestHandler):
                 (key_hash(key),),
             )
         self.send_json(200, {"revoked": cursor.rowcount == 1})
+
+    def reset_device(self, payload):
+        if not authorized(self.headers):
+            self.send_json(401, {"error": "Unauthorized"})
+            return
+        key = str(payload.get("key", "")).strip()
+        device_id = str(payload.get("deviceId", "")).strip()
+        if not key:
+            self.send_json(400, {"error": "Key is required"})
+            return
+        with connect() as connection:
+            license = connection.execute(
+                "SELECT id FROM licenses WHERE key_hash = ?",
+                (key_hash(key),),
+            ).fetchone()
+            if license is None:
+                self.send_json(404, {"reset": False, "error": "Key not found"})
+                return
+            if device_id:
+                cursor = connection.execute(
+                    "DELETE FROM activations WHERE license_id = ? AND device_id = ?",
+                    (license["id"], device_id),
+                )
+                removed = cursor.rowcount
+                self.send_json(200, {"reset": True, "removed": removed})
+                return
+            cursor = connection.execute(
+                "DELETE FROM activations WHERE license_id = ?",
+                (license["id"],),
+            )
+            self.send_json(200, {"reset": True, "removed": cursor.rowcount})
 
     def log_message(self, format, *args):
         return
