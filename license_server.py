@@ -41,6 +41,7 @@ def initialize():
                 key_hash TEXT NOT NULL UNIQUE,
                 expires_at TEXT,
                 device_limit INTEGER NOT NULL DEFAULT 1,
+                product TEXT NOT NULL DEFAULT '',
                 revoked INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
@@ -53,6 +54,14 @@ def initialize():
             );
             """
         )
+        columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(licenses)").fetchall()
+        }
+        if "product" not in columns:
+            connection.execute(
+                "ALTER TABLE licenses ADD COLUMN product TEXT NOT NULL DEFAULT ''"
+            )
 
 
 def authorized(headers) -> bool:
@@ -156,6 +165,7 @@ class LicenseHandler(BaseHTTPRequestHandler):
         self.send_json(200, {
             "valid": True,
             "expiresAt": expires_at,
+            "product": license["product"],
         })
 
     def check_status(self, key: str, device_id: str):
@@ -179,7 +189,11 @@ class LicenseHandler(BaseHTTPRequestHandler):
             if license["expires_at"] and datetime.fromisoformat(license["expires_at"]) <= utc_now():
                 self.send_json(403, {"valid": False, "error": "License expired"})
                 return
-            self.send_json(200, {"valid": True, "expiresAt": license["expires_at"]})
+            self.send_json(200, {
+                "valid": True,
+                "expiresAt": license["expires_at"],
+                "product": license["product"],
+            })
 
     def create_key(self, payload):
         if not authorized(self.headers):
@@ -190,6 +204,7 @@ class LicenseHandler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             device_limit = 1
         days = payload.get("days")
+        product = str(payload.get("product", "")).strip()
         expires_at = None
         if days is not None:
             try:
@@ -203,15 +218,26 @@ class LicenseHandler(BaseHTTPRequestHandler):
             try:
                 connection.execute(
                     """
-                    INSERT INTO licenses (key_hash, expires_at, device_limit, revoked, created_at)
-                    VALUES (?, ?, ?, 0, ?)
+                    INSERT INTO licenses (key_hash, expires_at, device_limit, product, revoked, created_at)
+                    VALUES (?, ?, ?, ?, 0, ?)
                     """,
-                    (key_hash(key), expires_at, max(1, device_limit), iso(utc_now())),
+                    (
+                        key_hash(key),
+                        expires_at,
+                        max(1, device_limit),
+                        product,
+                        iso(utc_now()),
+                    ),
                 )
             except sqlite3.IntegrityError:
                 self.send_json(409, {"error": "Key already exists"})
                 return
-        self.send_json(201, {"key": key, "expiresAt": expires_at, "deviceLimit": device_limit})
+        self.send_json(201, {
+            "key": key,
+            "expiresAt": expires_at,
+            "deviceLimit": device_limit,
+            "product": product,
+        })
 
     def revoke_key(self, payload):
         if not authorized(self.headers):
