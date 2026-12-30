@@ -577,6 +577,7 @@ class LicenseHandler(BaseHTTPRequestHandler):
         if not authorized(self.headers):
             self.send_json(401, {"error": "Unauthorized"})
             return
+        github = GITHUB_DATABASE_ENABLED
         persistent = os.path.isdir("/var/data")
         writable = False
         if persistent:
@@ -589,10 +590,11 @@ class LicenseHandler(BaseHTTPRequestHandler):
             except OSError:
                 writable = False
         self.send_json(200, {
+            "github": github,
             "persistent": persistent,
-            "writable": writable,
+            "writable": writable or github,
             "database": DATABASE,
-            "legacyFallback": DATABASE == LEGACY_DATABASE,
+            "legacyFallback": DATABASE == LEGACY_DATABASE and not github,
         })
 
     def revoke_key(self, payload):
