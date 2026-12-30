@@ -146,6 +146,8 @@ class LicenseHandler(BaseHTTPRequestHandler):
             self.add_device(payload)
         elif path == "/api/admin/delete-key":
             self.delete_key(payload)
+        elif path == "/api/admin/storage":
+            self.storage_status(payload)
         else:
             self.send_json(404, {"valid": False, "error": "Not found"})
 
@@ -445,6 +447,28 @@ class LicenseHandler(BaseHTTPRequestHandler):
                 "DELETE FROM licenses WHERE id = ?", (int(license_id),)
             )
         self.send_json(200, {"deleted": cursor.rowcount == 1})
+
+    def storage_status(self, payload):
+        if not authorized(self.headers):
+            self.send_json(401, {"error": "Unauthorized"})
+            return
+        persistent = os.path.isdir("/var/data")
+        writable = False
+        if persistent:
+            test_path = "/var/data/.license-write-test"
+            try:
+                with open(test_path, "w") as test_file:
+                    test_file.write("ok")
+                os.remove(test_path)
+                writable = True
+            except OSError:
+                writable = False
+        self.send_json(200, {
+            "persistent": persistent,
+            "writable": writable,
+            "database": DATABASE,
+            "legacyFallback": DATABASE == LEGACY_DATABASE,
+        })
 
     def revoke_key(self, payload):
         if not authorized(self.headers):
