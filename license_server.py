@@ -4,6 +4,10 @@ import os
 import secrets
 import shutil
 import sqlite3
+import base64
+import threading
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -16,6 +20,16 @@ DATABASE = os.getenv(
     "LICENSE_DATABASE",
     PERSISTENT_DATABASE if os.path.isdir("/var/data") else LEGACY_DATABASE,
 )
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
+GITHUB_DATABASE_REPO = os.getenv(
+    "GITHUB_DATABASE_REPO", "rufydamunmun984-ctrl/public"
+)
+GITHUB_DATABASE_PATH = os.getenv("GITHUB_DATABASE_PATH", "licenses.sqlite3")
+GITHUB_LOCAL_DATABASE = "/tmp/licenses-github.sqlite3"
+GITHUB_DATABASE_ENABLED = bool(GITHUB_TOKEN and GITHUB_DATABASE_REPO)
+if GITHUB_DATABASE_ENABLED:
+    DATABASE = GITHUB_LOCAL_DATABASE
+GITHUB_LOCK = threading.Lock()
 ADMIN_KEY = os.getenv("LICENSE_ADMIN_KEY", "")
 
 
@@ -38,7 +52,91 @@ def connect():
     return connection
 
 
+class GitHubStorageError(Exception):
+    pass
+
+
+def github_headers():
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if GITHUB_TOKEN:
+        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+    return headers
+
+
+def download_database_from_github():
+    if not GITHUB_DATABASE_ENABLED:
+        return
+    url = (
+        "https://api.github.com/repos/"
+        f"{GITHUB_DATABASE_REPO}/contents/{GITHUB_DATABASE_PATH}"
+    )
+    request = urllib.request.Request(url, headers=github_headers())
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        content = payload.get("content", "")
+        data = base64.b64decode(content.replace("\n", ""))
+        os.makedirs(os.path.dirname(GITHUB_LOCAL_DATABASE), exist_ok=True)
+        with open(GITHUB_LOCAL_DATABASE, "wb") as database_file:
+            database_file.write(data)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return
+        raise GitHubStorageError(f"GitHub database download failed ({error.code})") from error
+    except (OSError, json.JSONDecodeError, ValueError) as error:
+        raise GitHubStorageError("GitHub database download failed") from error
+
+
+def push_database_to_github():
+    if not GITHUB_DATABASE_ENABLED:
+        return
+    url = (
+        "https://api.github.com/repos/"
+        f"{GITHUB_DATABASE_REPO}/contents/{GITHUB_DATABASE_PATH}"
+    )
+    sha = None
+    get_request = urllib.request.Request(url, headers=github_headers())
+    try:
+        with urllib.request.urlopen(get_request, timeout=30) as response:
+            sha = json.loads(response.read().decode("utf-8")).get("sha")
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise GitHubStorageError(f"GitHub database lookup failed ({error.code})") from error
+    with GITHUB_LOCK:
+        with open(GITHUB_LOCAL_DATABASE, "rb") as database_file:
+            encoded = base64.b64encode(database_file.read()).decode("ascii")
+        body = {
+            "message": "Update license database",
+            "content": encoded,
+        }
+        if sha:
+            body["sha"] = sha
+        put_request = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={**github_headers(), "Content-Type": "application/json"},
+            method="PUT",
+        )
+        try:
+            with urllib.request.urlopen(put_request, timeout=30):
+                return
+        except urllib.error.HTTPError as error:
+            raise GitHubStorageError(f"GitHub database upload failed ({error.code})") from error
+        except urllib.error.URLError as error:
+            raise GitHubStorageError("GitHub database upload unreachable") from error
+
+
+def persist_database():
+    if GITHUB_DATABASE_ENABLED:
+        push_database_to_github()
+
+
 def initialize():
+    if GITHUB_DATABASE_ENABLED:
+        download_database_from_github()
     if DATABASE != LEGACY_DATABASE and not os.path.exists(DATABASE) and os.path.exists(LEGACY_DATABASE):
         os.makedirs(os.path.dirname(DATABASE), exist_ok=True)
         shutil.copy2(LEGACY_DATABASE, DATABASE)
@@ -90,6 +188,8 @@ def initialize():
             connection.execute(
                 "ALTER TABLE activations ADD COLUMN platform TEXT NOT NULL DEFAULT 'unknown'"
             )
+    if GITHUB_DATABASE_ENABLED:
+        push_database_to_github()
 
 
 def authorized(headers) -> bool:
@@ -202,6 +302,11 @@ class LicenseHandler(BaseHTTPRequestHandler):
                     "INSERT INTO activations (license_id, device_id, activated_at) VALUES (?, ?, ?)",
                     (license["id"], device_id, iso(utc_now())),
                 )
+        try:
+            persist_database()
+        except GitHubStorageError as error:
+            self.send_json(500, {"valid": False, "error": str(error)})
+            return
 
         expires_at = license["expires_at"]
         self.send_json(200, {
@@ -277,6 +382,11 @@ class LicenseHandler(BaseHTTPRequestHandler):
             except sqlite3.IntegrityError:
                 self.send_json(409, {"error": "Key already exists"})
                 return
+        try:
+            persist_database()
+        except GitHubStorageError as error:
+            self.send_json(500, {"error": str(error)})
+            return
         self.send_json(201, {
             "key": key,
             "expiresAt": expires_at,
@@ -392,6 +502,11 @@ class LicenseHandler(BaseHTTPRequestHandler):
             cursor = connection.execute(
                 "UPDATE licenses SET note = ? WHERE id = ?", (note, int(license_id))
             )
+        try:
+            persist_database()
+        except GitHubStorageError as error:
+            self.send_json(500, {"error": str(error)})
+            return
         self.send_json(200, {"updated": cursor.rowcount == 1})
 
     def add_device(self, payload):
@@ -432,6 +547,11 @@ class LicenseHandler(BaseHTTPRequestHandler):
             except sqlite3.IntegrityError:
                 self.send_json(409, {"error": "Device already exists"})
                 return
+        try:
+            persist_database()
+        except GitHubStorageError as error:
+            self.send_json(500, {"error": str(error)})
+            return
         self.send_json(201, {"added": True})
 
     def delete_key(self, payload):
@@ -446,6 +566,11 @@ class LicenseHandler(BaseHTTPRequestHandler):
             cursor = connection.execute(
                 "DELETE FROM licenses WHERE id = ?", (int(license_id),)
             )
+        try:
+            persist_database()
+        except GitHubStorageError as error:
+            self.send_json(500, {"error": str(error)})
+            return
         self.send_json(200, {"deleted": cursor.rowcount == 1})
 
     def storage_status(self, payload):
@@ -490,6 +615,11 @@ class LicenseHandler(BaseHTTPRequestHandler):
                     "UPDATE licenses SET revoked = 1 WHERE key_hash = ?",
                     (key_hash(key),),
                 )
+        try:
+            persist_database()
+        except GitHubStorageError as error:
+            self.send_json(500, {"error": str(error)})
+            return
         self.send_json(200, {"revoked": cursor.rowcount == 1})
 
     def reset_device(self, payload):
@@ -522,12 +652,22 @@ class LicenseHandler(BaseHTTPRequestHandler):
                     (license["id"], device_id),
                 )
                 removed = cursor.rowcount
+                try:
+                    persist_database()
+                except GitHubStorageError as error:
+                    self.send_json(500, {"error": str(error)})
+                    return
                 self.send_json(200, {"reset": True, "removed": removed})
                 return
             cursor = connection.execute(
                 "DELETE FROM activations WHERE license_id = ?",
                 (license["id"],),
             )
+            try:
+                persist_database()
+            except GitHubStorageError as error:
+                self.send_json(500, {"error": str(error)})
+                return
             self.send_json(200, {"reset": True, "removed": cursor.rowcount})
 
     def log_message(self, format, *args):
