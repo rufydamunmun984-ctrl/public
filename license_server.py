@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import base64
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -93,6 +94,7 @@ def download_database_from_github():
 def push_database_to_github():
     if not GITHUB_DATABASE_ENABLED:
         return
+    checkpoint_database()
     url = (
         "https://api.github.com/repos/"
         f"{GITHUB_DATABASE_REPO}/contents/{GITHUB_DATABASE_PATH}"
@@ -127,6 +129,21 @@ def push_database_to_github():
             raise GitHubStorageError(f"GitHub database upload failed ({error.code})") from error
         except urllib.error.URLError as error:
             raise GitHubStorageError("GitHub database upload unreachable") from error
+
+
+def checkpoint_database():
+    if not GITHUB_DATABASE_ENABLED:
+        return
+    for attempt in range(5):
+        connection = sqlite3.connect(DATABASE, timeout=10)
+        connection.execute("PRAGMA busy_timeout = 10000")
+        result = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        connection.close()
+        if result and result[0] == 0:
+            return
+        if attempt < 4:
+            time.sleep(0.2)
+    raise GitHubStorageError("Database checkpoint busy; GitHub upload skipped")
 
 
 def persist_database():
